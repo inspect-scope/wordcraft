@@ -38,6 +38,30 @@ impl<'a> BoxInput<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum FloatObstacle {
+    Table { area: Rect, overlap: bool },
+    Other(Rect),
+}
+
+impl FloatObstacle {
+    fn area(&self) -> Rect {
+        match self {
+            Self::Table { area, .. } | Self::Other(area) => *area,
+        }
+    }
+
+    fn blocks(&self, table: &TableFloat) -> bool {
+        !table.overlap || matches!(self, Self::Table { overlap: false, .. })
+    }
+
+    pub(super) fn translate(&mut self, x: f32, y: f32) {
+        let (Self::Table { area, .. } | Self::Other(area)) = self;
+        area.x += x;
+        area.y += y;
+    }
+}
+
 struct ParagraphSpacing<'a> {
     index: usize,
     listed: bool,
@@ -68,8 +92,8 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     foreground: &'state mut Vec<Foreground>,
     behind: usize,
     exclusions: &'state mut Vec<WrapArea>,
-    float_tables: &'state mut Vec<Rect>,
-    table_areas: &'state mut Vec<Rect>,
+    float_tables: &'state mut Vec<FloatObstacle>,
+    table_areas: &'state mut Vec<FloatObstacle>,
     page_table_wraps: &'state mut Vec<WrapArea>,
     previous_after: &'state mut f32,
     previous_style: &'state mut Option<(String, bool)>,
@@ -161,8 +185,9 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
             let legacy = if ctx.doc.settings.compat_mode < 15 { table::first_cell_left_margin(ctx, t) } else { 0.0 };
             let (rect, area) = box_float_table_rect(frame, width, *y, &layout, &float, legacy, float_tables);
             exclusions.push((area, false, None, WrapText::BothSides, true));
-            float_tables.push(area);
-            table_areas.push(area);
+            let obstacle = FloatObstacle::Table { area, overlap: float.overlap };
+            float_tables.push(obstacle);
+            table_areas.push(obstacle);
             if float.v_rel == Anchor::Page {
                 page_table_wraps.push((area, false, None, WrapText::BothSides, true));
             }
@@ -214,7 +239,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // Wrap areas of the box's floating objects.
     let mut excl: Vec<WrapArea> = Vec::new();
     // Areas of the box's floating tables, which other floating tables may have to avoid.
-    let mut float_tables: Vec<Rect> = Vec::new();
+    let mut float_tables: Vec<FloatObstacle> = Vec::new();
     // Deepest a floating picture or shape that takes part in the text flow reaches, so the box
     // (a table cell especially) grows to hold it instead of letting it hang past the box's own
     // bottom edge (#3108). Behind-text and in-front-of-text objects don't: a page-anchored logo or
@@ -266,7 +291,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     let r = float_rect(frame, (0.0, width), y, fw, h, &float);
                     push_para(&mut items, (story, &path), &pf, (0, pf.lines.len()), (r.x, r.y), fw, Edges::own(&pf, 0, pf.lines.len()));
                     excl.extend(wrap_area(r, &float, None));
-                    float_tables.push(r);
+                    float_tables.push(FloatObstacle::Other(r));
                     continue;
                 }
                 let (ctxl, before) = paragraph_spacing(ParagraphSpacing {
@@ -398,7 +423,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
             }
         }
     }
-    let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
+    let floats_bottom = float_tables.iter().map(|obstacle| obstacle.area().bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     if in_cell {
         for group in &mut foreground {
@@ -472,7 +497,7 @@ pub(crate) struct BoxLayout {
     pub(crate) exclusions: Vec<WrapArea>,
     pub(crate) items: Vec<Placed>,
     pub(super) foreground: Vec<Foreground>,
-    pub(crate) table_areas: Vec<Rect>,
+    pub(crate) table_areas: Vec<FloatObstacle>,
     pub(crate) page_table_wraps: Vec<WrapArea>,
     pub(crate) height: f32,
     pub(crate) floats_bottom: f32,
@@ -489,7 +514,7 @@ fn box_float_table_rect(
     tl: &table::TableLayout,
     f: &TableFloat,
     legacy: f32,
-    float_tables: &[Rect],
+    float_tables: &[FloatObstacle],
 ) -> (Rect, Rect) {
     let h = tl.rows.iter().map(|r| r.height).sum::<f32>().clamp(0.0, 100_000.0);
     let w = tl.width.clamp(1.0, 100_000.0);
@@ -530,15 +555,17 @@ fn box_float_table_rect(
     (r, r.inset(-dl, -dt, -dr, -db))
 }
 
-/// Floating table `f` at `r`, moved below the floating tables in its way when it may not
-/// overlap them. In Word 2013+ layout one placed by an offset keeps its distance from the text's
+/// Floating table `f` at `r`, moved below floating tables when either table forbids overlap.
+/// In Word 2013+ layout one placed by an offset keeps its distance from the text's
 /// left edge (`text_left`).
-pub(crate) fn clear_of_float_tables(mut r: Rect, f: &TableFloat, legacy: f32, text_left: f32, others: &[Rect]) -> Rect {
+pub(crate) fn clear_of_float_tables(mut r: Rect, f: &TableFloat, legacy: f32, text_left: f32, others: &[FloatObstacle]) -> Rect {
     let [dl, dt, dr, db] = f.dist_from_text();
     let keeps_text_distance = legacy == 0.0 && f.h_align.is_none() && f.x >= 0.0 && matches!(f.h_rel, Anchor::Margin | Anchor::Column);
     for _ in 0..64 {
         let area = r.inset(-dl, -dt, -dr, -db);
-        let Some(below) = others.iter().filter(|o| !f.overlap && o.intersects(&area)).map(|o| o.bottom()).reduce(f32::max) else { break };
+        let Some(below) = others.iter().filter(|o| o.blocks(f) && o.area().intersects(&area)).map(|o| o.area().bottom()).reduce(f32::max) else {
+            break;
+        };
         r.y = below + dt;
         if keeps_text_distance {
             r.x = r.x.max(text_left + dl);

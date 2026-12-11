@@ -32,6 +32,8 @@ mod styleref;
 
 mod table_contact;
 
+mod table_overlap;
+
 mod textbox;
 
 mod vertical;
@@ -13090,7 +13092,8 @@ fn header_boundary_obstacle() {
         let mut header_table = Table::new(1, 1, 40.0);
         header_table.rows[0].props.height = Some(FLOAT_HEIGHT);
         header_table.rows[0].props.height_rule = HeightRule::Exact;
-        header_table.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Margin, x: 300.0, y: -20.0, ..Default::default() });
+        header_table.props.float =
+            Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Margin, x: 300.0, y: -20.0, overlap: true, ..Default::default() });
         let id = doc
             .add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(boundary_header_para()), Arc::new(Block::Table(header_table))]);
         doc.last_section.headers.default = Some(id);

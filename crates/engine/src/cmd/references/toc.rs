@@ -88,6 +88,22 @@ pub(super) fn heading_style_level(p: &Paragraph) -> Option<u8> {
     p.props.style.as_deref()?.strip_prefix("Heading")?.trim().parse::<u8>().ok().filter(|l| (1..=9).contains(l))
 }
 
+// Zero-width markers can precede a hard break before the heading's printed text.
+fn heading_lead(para: &Paragraph) -> usize {
+    let mut after_break = None;
+    for (off, ch) in para.text.char_indices() {
+        if ch == OBJ && para.object_at(off).is_some_and(InlineObject::is_marker) {
+            continue;
+        }
+        if ch == '\u{000c}' {
+            after_break = Some(off + ch.len_utf8());
+            continue;
+        }
+        return after_break.unwrap_or(0);
+    }
+    after_break.unwrap_or(0)
+}
+
 /// The entries a TOC field collects from the body, in document order: built-in heading styles
 /// in the `\o` range, paragraphs with an outline level (`\u`), styles listed in `\t`, and TC
 /// fields (`\f`, levels `\l`).
@@ -125,7 +141,7 @@ pub(super) fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
         if style.starts_with("TOC") {
             continue;
         }
-        let lead = p.text.bytes().take_while(|b| *b == 0x0C).count();
+        let lead = heading_lead(p);
         let by_style =
             styles.iter().find(|(n, _)| s.doc.styles.get(style).is_some_and(|st| st.name.eq_ignore_ascii_case(n)) || n == style).map(|(_, l)| *l);
         // `Some(9)` direct outline level is body text: "Do Not Show in Table of Contents".
@@ -463,10 +479,27 @@ fn replace_toc_above_break(s: &mut Session, v: &Value, start: usize, tabs: &[(St
 /// A hidden `_Toc` bookmark around the heading at body block `i` (after its leading page breaks),
 /// reusing one already there; its name.
 pub(crate) fn toc_bookmark(s: &mut Session, i: usize, lead: usize) -> Result<String, CmdError> {
-    bookmark_heading(s, &Path::top(i), lead)
+    bookmark_heading(s, &Path::top(i), lead, 0)
 }
 
-fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String, CmdError> {
+fn highest_toc_id(s: &Session) -> u64 {
+    let mut highest = 0;
+    for story in std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().copied().map(StoryRef::Part)) {
+        for path in s.doc.para_paths(story) {
+            let Some(para) = s.doc.para(story, &path) else { continue };
+            for object in &para.objects {
+                if let InlineObject::BookmarkStart { name } | InlineObject::BookmarkEnd { name } = object
+                    && let Some(id) = name.strip_prefix("_Toc").and_then(|id| id.parse::<u64>().ok())
+                {
+                    highest = highest.max(id);
+                }
+            }
+        }
+    }
+    highest
+}
+
+fn bookmark_heading(s: &mut Session, path: &Path, lead: usize, reserved_id: u64) -> Result<String, CmdError> {
     const MARK: usize = wordcraft_doc::para::OBJ.len_utf8();
     let para = s.doc.para(StoryRef::Body, path).ok_or_else(|| CmdError::Failed("heading is gone".into()))?;
     if let Some(InlineObject::BookmarkStart { name }) = para.object_at(lead)
@@ -474,8 +507,10 @@ fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String,
     {
         return Ok(name.clone());
     }
-    let next =
-        s.doc.bookmarks().iter().filter_map(|(n, _)| n.strip_prefix("_Toc").and_then(|d| d.parse::<u64>().ok())).max().unwrap_or(0).saturating_add(1);
+    let next = highest_toc_id(s)
+        .max(reserved_id)
+        .checked_add(1)
+        .ok_or_else(|| CmdError::Failed("TOC bookmark identifier exceeds supported range".into()))?;
     let name = format!("_Toc{next:09}");
     let end = para.len();
     let props = CharProps::default();
@@ -520,6 +555,8 @@ pub fn update_toc(s: &mut Session) -> Result<(), CmdError> {
 /// Rebuild the entries the TOC field's switches ask for. The tab leader is `leader`, or the one
 /// the entries had (Word keeps it in the entries' tab stops, not in the field).
 fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, Vec<TabStop>)]) -> Result<(), CmdError> {
+    // Cached entry markers may be restored after regeneration. Their names stay reserved.
+    let reserved_id = highest_toc_id(s);
     range_toc_to_field(s)?;
     let Some((start, end)) = toc_range(s) else { return Ok(()) };
     let Some(instr) = s.doc.body.get(start).and_then(|b| b.as_para()).and_then(toc_field) else { return Ok(()) };
@@ -557,18 +594,17 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let column = |x: &wordcraft_doc::SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
     let width = s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x));
     let entries = toc_entries(s, &f);
-    let links: Vec<Option<String>> = if f.has('h') {
-        let mut v = Vec::new();
-        for e in &entries {
-            // TC fields link to their paragraph's start.
-            let lead = s.doc.para(StoryRef::Body, &e.path).map_or(0, |p| p.text.bytes().take_while(|b| *b == 0x0C).count());
-            v.push(Some(format!("#{}", bookmark_heading(s, &e.path, lead)?)));
-        }
-        v
-    } else {
-        vec![None; entries.len()]
-    };
     let no_pages = f.has('n').then(|| f.arg('n').and_then(level_range).unwrap_or((1, 9)));
+    let mut links = Vec::new();
+    for e in &entries {
+        if !f.has('h') && no_pages.is_some_and(|(a, b)| (a..=b).contains(&(e.level + 1))) {
+            links.push(None);
+            continue;
+        }
+        // Page numbers link even without h; h also links the title.
+        let lead = s.doc.para(StoryRef::Body, &e.path).map_or(0, heading_lead);
+        links.push(Some(format!("#{}", bookmark_heading(s, &e.path, lead, reserved_id)?)));
+    }
     let sep = f.arg('p').map(str::to_string).unwrap_or_else(|| "\t".into());
     let formats: Vec<_> = s.doc.sections().into_iter().map(|(_, section)| section.page_num_format).collect();
     for pass in 0..2 {
@@ -605,11 +641,11 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
                 (true, Some(_)) => format!("{}{sep}", e.text),
                 (false, _) => e.text.clone(),
             };
-            let props = CharProps { link, ..Default::default() };
-            let mut para = Paragraph::with_text(&text, props.clone()).styled(&toc_entry_style(s, e.level + 1));
+            let props = CharProps { link: link.clone().filter(|_| f.has('h')), ..Default::default() };
+            let mut para = Paragraph::with_text(&text, props).styled(&toc_entry_style(s, e.level + 1));
             if let Some(instr) = pageref {
                 let field = InlineObject::Field { instr, result: page.to_string(), locked: false, dirty: false, code: false, form: String::new() };
-                para.insert_object(para.len(), field, &props)?;
+                para.insert_object(para.len(), field, &CharProps { link, ..Default::default() })?;
             }
             para.mark = CharProps::default();
             if e.text.contains('\t') {

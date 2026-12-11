@@ -1,5 +1,5 @@
 use super::TableWrap;
-use super::boxes::{BoxInput, clear_of_float_tables, layout_box};
+use super::boxes::{BoxInput, FloatObstacle, clear_of_float_tables, layout_box};
 use super::ctx::{Ctx, with_pct_base, with_pin};
 use super::floats::{WrapArea, align_in};
 use super::flow::again;
@@ -370,17 +370,17 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
                 (below(&objects, pb.y, x, x + w, h), 0.0)
             }
         };
-        let mut obstacles = if f.overlap { Vec::new() } else { header_table_areas(ctx, pb) };
+        let mut obstacles = header_table_areas(ctx, pb);
         if !f.overlap {
             // TopAndBottom spans this table's current and possible distance-adjusted x.
             let left = x.min(h_area.0 + dl) - dl;
             let right = x.max(h_area.0 + dl) + w + dr;
-            obstacles.extend(header_wraps(ctx, pb).into_iter().map(
-                |(r, top_bottom, ..)| {
-                    if top_bottom { Rect::new(left, r.y, right - left, r.h) } else { r }
-                },
-            ));
-            obstacles.extend(pb.excl.iter().filter(|(.., table)| !table).map(|(r, ..)| *r));
+            obstacles.extend(
+                header_wraps(ctx, pb)
+                    .into_iter()
+                    .map(|(r, top_bottom, ..)| FloatObstacle::Other(if top_bottom { Rect::new(left, r.y, right - left, r.h) } else { r })),
+            );
+            obstacles.extend(pb.excl.iter().filter(|(.., table)| !table).map(|(r, ..)| FloatObstacle::Other(*r)));
         }
         obstacles.extend_from_slice(&pb.float_tables);
         let r = clear_of_float_tables(Rect::new(x, align_in(v_area, f.y, h, f.v_align), w, h), f, legacy, h_area.0, &obstacles);
@@ -424,7 +424,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
         }
         let area = r.inset(-dl, -dt, -dr, -db);
         pb.excl.push((area, false, None, WrapText::BothSides, true));
-        pb.float_tables.push(area);
+        pb.float_tables.push(FloatObstacle::Table { area, overlap: f.overlap });
         return;
     }
 }

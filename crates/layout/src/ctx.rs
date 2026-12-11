@@ -1,3 +1,4 @@
+use super::boxes::FloatObstacle;
 use super::cache::{Key, LayoutCache, Totals, has_page_fields, has_total_fields, hash_of};
 use super::floats::{EarlyFloats, WrapArea};
 use super::foreground::{Foreground, order_foreground};
@@ -5,7 +6,7 @@ use super::headers::HfLinks;
 use super::placed::Placed;
 use super::{
     Anchor, Arc, Block, CharProps, Counters, DocLayout, Document, FieldCtx, Float, HashMap, HashSet, HideDeleted, InlineObject, LayoutOptions, Level,
-    ParaLayout, Paragraph, Rect, Rgb, SectionProps, StoryRef, ViewMode, Wrap, contour, math, para, styleref, textbox,
+    ParaLayout, Paragraph, Rgb, SectionProps, StoryRef, ViewMode, Wrap, contour, math, para, styleref, textbox,
 };
 use super::{BackBodyWraps, PriorBodyWraps};
 
@@ -64,7 +65,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) pin: Option<Pin>,
     pub(crate) footer_wraps: HashMap<(usize, u32, bool), Vec<WrapArea>>,
     pub(crate) header_wraps: HashMap<(usize, u32, bool), Vec<WrapArea>>,
-    pub(crate) header_tables: HashMap<(usize, u32, bool), Vec<Rect>>,
+    pub(crate) header_tables: HashMap<(usize, u32, bool), Vec<FloatObstacle>>,
     /// Extents of source-stable outer floating boxes for this pass.
     pub(super) frames: textbox::FrameCache,
     /// Heights of text boxes that resize to fit their text, by (story, width), worked out once

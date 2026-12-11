@@ -48,6 +48,41 @@ fn read_body(body: &str) -> Document {
     wordcraft_docx::read(&docx(body, &[], &[])).unwrap()
 }
 
+/// Word's omitted vertical table anchor is the margin (MS-OE376 2.1.163c).
+#[test]
+fn table_anchor_defaults() {
+    for (attr, vertical) in [
+        ("", Anchor::Margin),
+        (r#"w:vertAnchor="text""#, Anchor::Paragraph),
+        (r#"w:vertAnchor="page""#, Anchor::Page),
+        (r#"w:vertAnchor="margin""#, Anchor::Margin),
+    ] {
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblpPr {attr} w:tblpX="1" w:tblpYSpec="bottom"/></w:tblPr><w:tblGrid><w:gridCol w:w="2400"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Review record</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#
+        );
+        let mut doc = read_body(&body);
+        for _ in 0..=1 {
+            let float = doc.body.iter().find_map(|b| b.as_table()).unwrap().props.float.unwrap();
+            assert_eq!(float.v_rel, vertical, "{attr}");
+            assert_eq!(float.h_rel, Anchor::Column);
+            assert_eq!(float.v_align, Some(FloatAlign::End));
+            doc = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+        }
+    }
+}
+
+/// Word ignores empty positioning and zero text-horizontal, non-text-vertical offsets.
+#[test]
+fn table_position_ignored() {
+    for attrs in ["", r#"w:horzAnchor="text" w:vertAnchor="margin" w:tblpX="0" w:tblpY="0""#, r#"w:horzAnchor="text" w:tblpX="0" w:tblpY="0""#] {
+        let body = format!(
+            r#"<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblpPr {attrs}/></w:tblPr><w:tblGrid><w:gridCol w:w="2400"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Record</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#
+        );
+        let doc = read_body(&body);
+        assert_eq!(doc.body, read_body(&body.replace(&format!("<w:tblpPr {attrs}/>"), "")).body, "{attrs}");
+    }
+}
+
 /// Markup compatibility replaces an AlternateContent wrapper with one selected branch,
 /// including where a table expects rows or cells (ECMA-376 Part 3).
 #[test]
