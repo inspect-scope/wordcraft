@@ -101,7 +101,7 @@ fn docx_styleref_header_shows_each_page_s_chapter() {
 }
 
 /// #402: Custom Table of Contents settings become TOC switches, and updating honours them:
-/// levels (`\o`), a style with a level (`\t`), no hyperlinks, page numbers after a space
+/// levels (`\o`), a style with a level (`\t`), plain titles, page numbers after a space
 /// (`\p`), or none at all (`\n`).
 #[test]
 fn toc_switches_shape_the_entries() {
@@ -122,7 +122,16 @@ fn toc_switches_shape_the_entries() {
         .map(|p| (p.props.style.clone().unwrap(), p.plain_text()))
         .collect();
     assert_eq!(entries, [("TOC1", "Intro 1"), ("TOC2", "Part 1"), ("TOC2", "Note 1")].map(|(a, b)| (a.to_string(), b.to_string())));
-    assert!(s.doc.bookmarks().is_empty(), "no hyperlinks, no _Toc bookmarks");
+    assert_eq!(s.doc.bookmarks().len(), 3, "page numbers target the included headings");
+    assert!(
+        s.doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .filter(|p| p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC")))
+            .all(|p| { p.runs.first().is_none_or(|run| run.props.link.is_none()) }),
+        "entry titles stay plain without the h switch"
+    );
     // Settings again replace the table in place; hyperlinks bookmark the headings.
     s.run("references.toc", &json!({"levels": 3, "pageNumbers": false})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body).matches("Contents").count(), 1);

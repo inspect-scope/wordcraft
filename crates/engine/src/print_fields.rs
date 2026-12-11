@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use wordcraft_doc::{Document, InlineObject, Paragraph, Pos, StoryRef};
+use wordcraft_doc::{Document, InlineObject, Paragraph, Path, Pos, StoryRef};
 use wordcraft_layout::{DocLayout, LayoutCache, LayoutOptions};
 
 use crate::cmd::references::FieldCode;
@@ -13,6 +13,7 @@ const MAX_PAGE_REF_PASSES: usize = 16;
 const MAX_REF_WORK_BYTES: usize = 64 * 1024 * 1024;
 const REF_NAME: &str = "REF";
 const PAGE_REF_NAME: &str = "PAGEREF";
+const SEQ_NAME: &str = "SEQ";
 const MISSING_TARGET: &str = "Missing reference target.";
 const REF_INSPECTION_LIMIT: &str = "Print cross-reference inspection exceeds the work limit";
 
@@ -35,8 +36,9 @@ pub(crate) fn prepare(doc: &Document, opts: &LayoutOptions) -> Result<PrintCopy,
         let layout = wordcraft_layout::layout(&doc, &mut cache, opts);
         return Ok(PrintCopy { doc, layout });
     }
-    let held = held_ref_targets(&doc, MAX_REF_WORK_BYTES)?;
     let mut budget = MAX_REF_WORK_BYTES;
+    refresh_sequences(&mut doc, &mut budget)?;
+    let held = held_ref_targets(&doc, MAX_REF_WORK_BYTES)?;
     settle_text(&mut doc, &mut budget, &held)?;
     for _ in 0..MAX_PAGE_REF_PASSES {
         let layout = wordcraft_layout::layout(&doc, &mut cache, opts);
@@ -72,6 +74,7 @@ fn settle_text(doc: &mut Document, budget: &mut usize, held: &HashSet<String>) -
 fn refresh(doc: &mut Document, pass: RefPass<'_>, budget: &mut usize, held: &HashSet<String>) -> Result<bool, String> {
     let bookmarks: std::collections::HashMap<_, _> = doc.bookmarks().into_iter().collect();
     let nonbody_targets = nonbody_bookmarks(doc);
+    let numbers = print_number_labels(doc);
     let sections = doc.sections();
     let pages: std::collections::HashMap<_, _> = match pass {
         RefPass::Text => Default::default(),
@@ -124,12 +127,14 @@ fn refresh(doc: &mut Document, pass: RefPass<'_>, budget: &mut usize, held: &Has
                     continue;
                 }
                 let Some(target) = code.args.first() else { continue };
-                if wanted == REF_NAME && held.contains(target) {
+                let numbered = numbered_ref(&code);
+                if wanted == REF_NAME && !numbered && held.contains(target) {
                     continue;
                 }
                 let text = match bookmarks.get(target) {
                     None if nonbody_targets.contains(target) => None,
                     None => Some(MISSING_TARGET.to_string()),
+                    Some(start) if numbered => number_result(&numbers, &code, start, &pos),
                     Some(start) if wanted == REF_NAME => inline_bookmark(doc, target, start, *budget)?,
                     Some(_) => {
                         pages.get(target).map(|(number, format)| wordcraft_layout::fields::format_switch(instr).unwrap_or(*format).format(*number))
@@ -168,9 +173,13 @@ fn print_ref_code(instr: &str) -> Option<FieldCode> {
     if !matches!(code.name.as_str(), REF_NAME | PAGE_REF_NAME) || code.args.len() != 1 {
         return None;
     }
-    // Numbered, relative and note references need their own evaluators.
+    if code.switches.iter().filter(|(s, _)| matches!(s, 'n' | 'r' | 'w')).count() > 1 {
+        return None;
+    }
+    // Position, note and custom separator switches retain their complete saved result.
     if code.switches.iter().any(|(s, arg)| match s {
-        'h' => false,
+        'h' => arg.is_some(),
+        'n' | 'r' | 'w' => code.name != REF_NAME || arg.is_some(),
         '*' => !arg.as_deref().is_some_and(|a| {
             a.eq_ignore_ascii_case("MERGEFORMAT")
                 || a.eq_ignore_ascii_case("CHARFORMAT")
@@ -185,6 +194,172 @@ fn print_ref_code(instr: &str) -> Option<FieldCode> {
         return None;
     }
     Some(code)
+}
+
+struct NumberLabel {
+    own: String,
+    full: String,
+}
+
+fn numbered_ref(code: &FieldCode) -> bool {
+    code.name == REF_NAME && ['n', 'r', 'w'].into_iter().any(|s| code.has(s))
+}
+
+fn print_number_labels(doc: &Document) -> HashMap<Path, NumberLabel> {
+    use wordcraft_doc::{numbering::Counters, section::NumFormat};
+    let mut counters = Counters::default();
+    let mut labels = HashMap::new();
+    for path in doc.para_paths(StoryRef::Body) {
+        let Some(para) = doc.para(StoryRef::Body, &path) else { continue };
+        let Some(num) = doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0) else { continue };
+        let Some((label, definition)) = counters.next_label(&doc.numbering, num.num, num.level) else { continue };
+        if matches!(definition.format, NumFormat::Bullet | NumFormat::None) {
+            continue;
+        }
+        let own = label.trim().trim_end_matches('.').to_string();
+        let values = counters.values(&doc.numbering, num.num).unwrap_or_default();
+        let mut above = Vec::new();
+        for (level, value) in values.iter().enumerate().take(usize::from(num.level.min(8))) {
+            let Some(def) = doc.numbering.level(num.num, level as u8) else { continue };
+            if matches!(def.format, NumFormat::None | NumFormat::Bullet) || definition.text.contains(&format!("%{}", level + 1)) {
+                continue;
+            }
+            let format = if definition.legal && def.format != NumFormat::DecimalZero { NumFormat::Decimal } else { def.format };
+            above.push(format.format(*value));
+        }
+        let full = if above.is_empty() { own.clone() } else { format!("{}.{own}", above.join(".")) };
+        labels.insert(path, NumberLabel { own, full });
+    }
+    labels
+}
+
+fn number_result(numbers: &HashMap<Path, NumberLabel>, code: &FieldCode, target: &Pos, source: &Pos) -> Option<String> {
+    if target.story != StoryRef::Body {
+        return None;
+    }
+    let label = numbers.get(&target.path)?;
+    // A numbered source needs relative-context trimming, not the full target number.
+    if code.has('r') && source.story == StoryRef::Body && numbers.contains_key(&source.path) {
+        return None;
+    }
+    Some(if code.has('n') { label.own.clone() } else { label.full.clone() })
+}
+
+fn print_seq_code(instr: &str) -> Option<FieldCode> {
+    let code = FieldCode::parse(instr);
+    if code.name != SEQ_NAME || code.args.len() != 1 || code.args.first()?.contains('\\') {
+        return None;
+    }
+    // Parsed formatting must also be readable by the formatter used for the result.
+    if wordcraft_layout::fields::format_switch(instr).is_none()
+        && code.switches.iter().any(|(s, arg)| {
+            *s == '*' && arg.as_deref().is_some_and(|v| wordcraft_layout::fields::format_switch(&format!(r"SEQ value \* {v}")).is_some())
+        })
+    {
+        return None;
+    }
+    if instr
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix('\\'))
+        .any(|switch| !matches!(switch.as_bytes(), [b'*' | b'c' | b'C' | b'h' | b'H' | b'r' | b'R' | b's' | b'S']))
+        || code.switches.iter().any(|(s, arg)| match s {
+            'c' | 'h' => arg.is_some(),
+            'r' => arg.as_deref().and_then(|v| v.parse::<u32>().ok()).is_none(),
+            's' => !arg.as_deref().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| (1..=9).contains(&n)),
+            '*' => {
+                !arg.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("MERGEFORMAT") || v.eq_ignore_ascii_case("CHARFORMAT"))
+                    && arg.as_deref().is_none_or(|v| wordcraft_layout::fields::format_switch(&format!(r"SEQ value \* {v}")).is_none())
+            }
+            _ => true,
+        })
+    {
+        return None;
+    }
+    Some(code)
+}
+
+// A locked, ranged or unsupported member makes its sequence count ambiguous.
+fn held_sequences(doc: &Document) -> HashSet<String> {
+    let ranges = doc.field_ranges(StoryRef::Body);
+    let mut held = HashSet::new();
+    for path in doc.para_paths(StoryRef::Body) {
+        let Some(para) = doc.para(StoryRef::Body, &path) else { continue };
+        for (off, object) in para.object_offsets().into_iter().zip(&para.objects) {
+            let (instr, locked) = match object {
+                InlineObject::Field { instr, locked, code, .. } => (instr, *locked || *code),
+                InlineObject::FieldStart { instr, .. } => (instr, true),
+                _ => continue,
+            };
+            let code = FieldCode::parse(instr);
+            if code.name != SEQ_NAME {
+                continue;
+            }
+            let Some(id) = code.args.first() else { continue };
+            let pos = Pos::new(StoryRef::Body, path.clone(), off);
+            if locked || print_seq_code(instr).is_none() || ranges.iter().any(|r| r.start < pos && pos < r.end) {
+                held.insert(id.clone());
+            }
+        }
+    }
+    held
+}
+
+fn refresh_sequences(doc: &mut Document, budget: &mut usize) -> Result<(), String> {
+    let held = held_sequences(doc);
+    let mut headings = [0u32; 9];
+    let mut counters: HashMap<String, (u32, u32)> = HashMap::new();
+    let locks: Vec<_> = doc.field_ranges(StoryRef::Body).into_iter().filter(|r| r.locked).collect();
+    for path in doc.para_paths(StoryRef::Body) {
+        let Some(para) = doc.para(StoryRef::Body, &path) else { continue };
+        if let Some(level) = para.props.style.as_deref().and_then(|v| v.strip_prefix("Heading")).and_then(|v| v.trim().parse::<usize>().ok())
+            && let Some(count) = level.checked_sub(1).and_then(|n| headings.get_mut(n))
+        {
+            *count = count.saturating_add(1);
+        }
+        let mut updates = Vec::new();
+        for (index, (off, object)) in para.object_offsets().into_iter().zip(&para.objects).enumerate() {
+            let InlineObject::Field { instr, result, locked: false, .. } = object else { continue };
+            let pos = Pos::new(StoryRef::Body, path.clone(), off);
+            if locks.iter().any(|r| r.start < pos && pos < r.end) {
+                continue;
+            }
+            let Some(code) = print_seq_code(instr) else { continue };
+            let Some(id) = code.args.first() else { continue };
+            if held.contains(id) {
+                continue;
+            }
+            let epoch = code.arg('s').and_then(|v| v.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)).and_then(|n| headings.get(n));
+            let counter = counters.entry(id.clone()).or_default();
+            if let Some(epoch) = epoch
+                && counter.1 != *epoch
+            {
+                *counter = (0, *epoch);
+            }
+            if let Some(reset) = code.arg('r').and_then(|v| v.parse::<u32>().ok()) {
+                counter.0 = reset;
+            } else if !code.has('c') {
+                counter.0 = counter.0.saturating_add(1);
+            }
+            let format = wordcraft_layout::fields::format_switch(instr).unwrap_or_default();
+            let text = if code.has('h') { String::new() } else { wordcraft_layout::fields::field_number(instr, format, counter.0) };
+            if text != *result {
+                *budget = budget.checked_sub(text.len()).ok_or("Print sequence text exceeds the work limit")?;
+                updates.push((index, text));
+            }
+        }
+        if updates.is_empty() {
+            continue;
+        }
+        let para = doc.para_mut(StoryRef::Body, &path).map_err(|e| e.to_string())?;
+        for (index, text) in updates {
+            if let Some(InlineObject::Field { result, dirty, .. }) = para.objects.get_mut(index) {
+                *result = text;
+                *dirty = false;
+            }
+        }
+        para.touch();
+    }
+    Ok(())
 }
 
 fn nonbody_bookmarks(doc: &Document) -> HashSet<String> {
@@ -227,6 +402,8 @@ fn held_ref_targets(doc: &Document, mut budget: usize) -> Result<HashSet<String>
     let nonbody = nonbody_bookmarks(doc);
     let mut held: HashSet<_> = nonbody.iter().filter(|name| !bookmarks.contains_key(*name)).cloned().collect();
     let ranges = doc.field_ranges(StoryRef::Body);
+    let numbers = print_number_labels(doc);
+    let held_seq = held_sequences(doc);
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
     for (name, start) in &bookmarks {
         let Some(para) = doc.para(start.story, &start.path) else {
@@ -264,12 +441,22 @@ fn held_ref_targets(doc: &Document, mut budget: usize) -> Result<HashSet<String>
                 _ => continue,
             };
             budget = budget.checked_sub(instr.len()).ok_or(REF_INSPECTION_LIMIT)?;
+            if let Some(code) = print_seq_code(instr)
+                && code.args.first().is_some_and(|id| !held_seq.contains(id))
+            {
+                continue;
+            }
             let Some(code) = print_ref_code(instr) else {
                 held.insert(name.clone());
                 break;
             };
             let Some(target) = code.args.first() else { continue };
-            if code.name == REF_NAME {
+            if numbered_ref(&code) {
+                if bookmarks.get(target).and_then(|pos| number_result(&numbers, &code, pos, start)).is_none() {
+                    held.insert(name.clone());
+                    break;
+                }
+            } else if code.name == REF_NAME {
                 budget = budget
                     .checked_sub(name.len())
                     .and_then(|left| left.checked_sub(target.len()))
@@ -448,6 +635,173 @@ mod tests {
     }
 
     #[test]
+    fn print_number_refs_refresh() {
+        use wordcraft_doc::{numbering::ListKind, props::NumRef};
+        let props = CharProps::default();
+        let mut doc = Document::new();
+        let num = doc.numbering.add_list(ListKind::Legal);
+        let mut lookup = Paragraph::new();
+        for (instr, cached, flags) in [
+            (r"REF ItemMark \r \h", "", FieldFlags::Clean),
+            (r"REF ItemMark \w", "Outdated number", FieldFlags::Dirty),
+            (r"REF ItemMark \n", "Outdated number", FieldFlags::Clean),
+            (r"REF ItemMark \r", "Locked number", FieldFlags::LockedDirty),
+            (r"REF ItemMark \r \p", "Relative position", FieldFlags::Clean),
+        ] {
+            lookup.insert_object(lookup.len(), field(instr, cached, flags), &props).unwrap();
+            lookup.insert_text(lookup.len(), " | ", &props).unwrap();
+        }
+        doc.body = vec![para_block(lookup)];
+        for (level, text) in [(0, "Part"), (1, "Area"), (2, "Item")] {
+            let mut para = Paragraph::with_text(text, props.clone());
+            para.props.numbering = Some(NumRef { num, level });
+            if level == 2 {
+                para.insert_object(0, InlineObject::BookmarkStart { name: "ItemMark".into() }, &props).unwrap();
+                para.insert_object(para.len(), InlineObject::BookmarkEnd { name: "ItemMark".into() }, &props).unwrap();
+            }
+            doc.body.push(para_block(para));
+        }
+        let doc = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+        let before = serde_json::to_value(&doc).unwrap();
+        let print = super::prepare(&doc, &Default::default()).unwrap();
+        assert_eq!(
+            print.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(),
+            "1.1.1 | 1.1.1 | 1.1.1 | Locked number | Relative position | "
+        );
+        let text = pdf_text(&crate::io::save_bytes("out.pdf", &doc).unwrap()).concat();
+        assert!(text.contains("1.1.1 | 1.1.1 | 1.1.1 | Locked number | Relative position |"), "{text}");
+        assert_eq!(serde_json::to_value(&doc).unwrap(), before);
+    }
+
+    #[test]
+    fn print_seq_refreshes_copy() {
+        let props = CharProps::default();
+        let mut doc = Document::new();
+        let mut table = wordcraft_doc::Table::new(8, 1, 200.0);
+        for (row, (instr, cached, flags)) in [
+            ("SEQ Row", "8", FieldFlags::Clean),
+            ("SEQ Row", "14", FieldFlags::Dirty),
+            ("SEQ Fixed", "Locked counter", FieldFlags::LockedDirty),
+            (r"SEQ Row \r 5", "Old reset", FieldFlags::Clean),
+            (r"SEQ Row \c", "Old repeat", FieldFlags::Clean),
+            (r"SEQ Row \h", "Old hidden", FieldFlags::Clean),
+            ("SEQ Row", "Old next", FieldFlags::Clean),
+            (r"SEQ Letter \* ROMAN", "Old format", FieldFlags::Clean),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut para = Paragraph::new();
+            para.insert_object(0, field(instr, cached, flags), &props).unwrap();
+            table.rows[row].cells[0].blocks = vec![para_block(para)];
+        }
+        doc.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(table))];
+        let doc = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+        let before = serde_json::to_value(&doc).unwrap();
+        let print = super::prepare(&doc, &Default::default()).unwrap();
+        for (index, expected) in ["1", "2", "Locked counter", "5", "5", "", "7", "I"].into_iter().enumerate() {
+            assert_eq!(print.doc.para(StoryRef::Body, &Path(vec![0, index as u32, 0, 0])).unwrap().plain_text(), expected);
+        }
+        let text = pdf_text(&crate::io::save_bytes("out.pdf", &doc).unwrap()).concat();
+        assert!(!text.contains("Old"), "{text}");
+        assert!(text.contains("Locked counter"), "{text}");
+        assert_eq!(serde_json::to_value(&doc).unwrap(), before);
+    }
+
+    #[test]
+    fn print_seq_ref_and_locks() {
+        let props = CharProps::default();
+        let mut doc = Document::new();
+        let mut lookup = Paragraph::with_text("Current count: ", props.clone());
+        lookup.insert_object(lookup.len(), field("REF CounterMark", "Old count", FieldFlags::Clean), &props).unwrap();
+        let mut target = Paragraph::new();
+        target.insert_object(0, InlineObject::BookmarkStart { name: "CounterMark".into() }, &props).unwrap();
+        target.insert_object(target.len(), field("SEQ Entry", "Old sequence", FieldFlags::Clean), &props).unwrap();
+        target.insert_object(target.len(), InlineObject::BookmarkEnd { name: "CounterMark".into() }, &props).unwrap();
+        doc.body = vec![para_block(lookup), para_block(target)];
+        let before = serde_json::to_value(&doc).unwrap();
+        let print = super::prepare(&doc, &Default::default()).unwrap();
+        assert_eq!(print.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(), "Current count: 1");
+        let text = pdf_text(&crate::io::save_bytes("out.pdf", &doc).unwrap()).concat();
+        assert!(text.contains("Current count: 1"), "{text}");
+        assert_eq!(serde_json::to_value(&doc).unwrap(), before);
+        let target = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        if let InlineObject::Field { locked, .. } = &mut target.objects[1] {
+            *locked = true;
+        }
+        let print = super::prepare(&doc, &Default::default()).unwrap();
+        assert_eq!(print.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(), "Current count: Old count");
+        assert_eq!(print.doc.para(StoryRef::Body, &Path::top(1)).unwrap().plain_text(), "Old sequence");
+    }
+
+    #[test]
+    fn print_seq_holds_uncertain_ids() {
+        let props = CharProps::default();
+        for unsupported in [
+            r"SEQ Entry \unknown",
+            r"SEQ Entry \* invalid \* Arabic",
+            r"SEQ Entry \restart 5",
+            r"SEQ Entry \hide",
+            r#"SEQ Entry "\restart" 5"#,
+            r#"SEQ Entry \* "ROMAN""#,
+        ] {
+            let mut doc = Document::new();
+            let mut para = Paragraph::new();
+            for instr in ["SEQ Entry", unsupported, "SEQ Entry"] {
+                para.insert_object(para.len(), field(instr, "Saved count", FieldFlags::Clean), &props).unwrap();
+            }
+            doc.body = vec![para_block(para)];
+            let before = serde_json::to_value(&doc).unwrap();
+            let print = super::prepare(&doc, &Default::default()).unwrap();
+            assert_eq!(serde_json::to_value(&print.doc).unwrap(), before, "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn print_ref_number_contexts() {
+        use wordcraft_doc::{numbering::ListKind, props::NumRef};
+        for (parent_start, include_parent) in [(1, true), (0, true), (0, false)] {
+            let props = CharProps::default();
+            let mut doc = Document::new();
+            let num = doc.numbering.add_list(ListKind::Numbered);
+            doc.numbering.nums.iter_mut().find(|n| n.id == num).unwrap().start_overrides.push((0, parent_start));
+            doc.body.clear();
+            for (level, text) in [(0, "Part"), (1, "Item")] {
+                if level == 0 && !include_parent {
+                    continue;
+                }
+                let mut para = Paragraph::with_text(text, props.clone());
+                para.props.numbering = Some(NumRef { num, level });
+                if level == 1 {
+                    para.insert_object(0, InlineObject::BookmarkStart { name: "ItemMark".into() }, &props).unwrap();
+                    para.insert_object(para.len(), InlineObject::BookmarkEnd { name: "ItemMark".into() }, &props).unwrap();
+                }
+                doc.body.push(para_block(para));
+            }
+            let mut lookup = Paragraph::new();
+            for instr in [r"REF ItemMark \n", r"REF ItemMark \w", r"REF ItemMark \r"] {
+                lookup.insert_object(lookup.len(), field(instr, "Saved relative", FieldFlags::Clean), &props).unwrap();
+                lookup.insert_text(lookup.len(), " | ", &props).unwrap();
+            }
+            let lookup_index = doc.body.len();
+            doc.body.push(para_block(lookup.clone()));
+            lookup.props.numbering = Some(NumRef { num, level: 1 });
+            doc.body.push(para_block(lookup));
+            let before = serde_json::to_value(&doc).unwrap();
+            let print = super::prepare(&doc, &Default::default()).unwrap();
+            assert_eq!(
+                print.doc.para(StoryRef::Body, &Path::top(lookup_index)).unwrap().plain_text(),
+                format!("a | {parent_start}.a | {parent_start}.a | ")
+            );
+            assert_eq!(
+                print.doc.para(StoryRef::Body, &Path::top(lookup_index + 1)).unwrap().plain_text(),
+                format!("a | {parent_start}.a | Saved relative | ")
+            );
+            assert_eq!(serde_json::to_value(&doc).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn compact_refs_keep_cache() {
         let mut doc = control();
         let props = CharProps::default();
@@ -552,7 +906,7 @@ mod tests {
     #[test]
     fn quoted_refs_hold_cache() {
         for instr in [r#"REF"Target""#, r#""REF" Target"#] {
-            for nested in ["PAGE", "NUMPAGES", "SEQ Figure", "MERGEFIELD Caption"] {
+            for nested in ["PAGE", "NUMPAGES", r"SEQ Figure \unsupported", "MERGEFIELD Caption"] {
                 let props = CharProps::default();
                 let mut doc = Document::new();
                 let mut lookup = Paragraph::new();
@@ -584,7 +938,7 @@ mod tests {
 
     #[test]
     fn print_ref_holds_nested_fields() {
-        for (instr, painted) in [("PAGE", "1"), ("NUMPAGES", "1"), ("SEQ Figure", "99"), ("MERGEFIELD Caption", "99"), (r"REF Other \n", "99")] {
+        for (instr, painted) in [("PAGE", "1"), ("NUMPAGES", "1"), ("MERGEFIELD Caption", "99"), (r"REF Other \p", "99")] {
             let props = CharProps::default();
             let mut doc = Document::new();
             let mut lookup = Paragraph::with_text("Refs ", props.clone());

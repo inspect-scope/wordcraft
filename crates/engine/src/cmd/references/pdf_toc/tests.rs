@@ -631,3 +631,237 @@ fn hand_made_last_entry_is_kept() {
     assert_eq!(session.doc.body[start + 1].as_para().unwrap().plain_text(), "Included\t1");
     assert_eq!(last - start, 2);
 }
+
+#[test]
+fn marked_heading_text_page() {
+    let mut doc = control();
+    doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap().section = None;
+    let heading = doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+    heading.insert_text(0, "\u{000c}", &CharProps::default()).unwrap();
+    heading.insert_object(heading.len(), InlineObject::BookmarkEnd { name: "_TocExample".into() }, &CharProps::default()).unwrap();
+    heading.insert_object(0, InlineObject::BookmarkStart { name: "_TocExample".into() }, &CharProps::default()).unwrap();
+    let source = serde_json::to_value(&doc).unwrap();
+    let session = refresh_doc(doc.clone()).unwrap();
+    let print = crate::print_fields::prepare(&session.doc, &Default::default()).unwrap();
+    let (start, _) = toc_range(&session).unwrap();
+    assert_eq!(print.doc.body[start + 1].as_para().unwrap().plain_text(), "Included\t2");
+    assert_eq!(serde_json::to_value(&doc).unwrap(), source);
+}
+
+fn marked_cache() -> Document {
+    let mut doc = control();
+    let heading = doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+    heading.insert_object(heading.len(), InlineObject::BookmarkEnd { name: "_TocExample".into() }, &CharProps::default()).unwrap();
+    heading.insert_object(0, InlineObject::BookmarkStart { name: "_TocExample".into() }, &CharProps::default()).unwrap();
+    let entry = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    entry.delete(OBJ.len_utf8(), entry.len()).unwrap();
+    entry.insert_text(entry.len(), "Included\t", &CharProps::default()).unwrap();
+    entry
+        .insert_object(
+            entry.len(),
+            InlineObject::Field {
+                instr: "PAGEREF _TocExample \\h".into(),
+                result: "99".into(),
+                locked: false,
+                dirty: false,
+                code: false,
+                form: String::new(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    for (off, name) in [(OBJ.len_utf8() + 8, "EntryEnd"), (OBJ.len_utf8() + 3, "EntryStart")] {
+        entry.insert_object(off, InlineObject::BookmarkEnd { name: name.into() }, &CharProps::default()).unwrap();
+        entry.insert_object(off, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+    }
+    doc
+}
+
+#[test]
+fn cache_marker_positions() {
+    let source = marked_cache();
+    let before = serde_json::to_value(&source).unwrap();
+    let session = refresh_doc(source.clone()).unwrap();
+    let (start, _) = toc_range(&session).unwrap();
+    let entry = session.doc.body[start + 1].as_para().unwrap();
+    assert_eq!(entry.plain_text(), "Included\t1");
+    let mut prefix = String::new();
+    let mut objects = entry.objects.iter();
+    let mut markers = Vec::new();
+    for ch in entry.text.chars() {
+        if ch != OBJ {
+            prefix.push(ch);
+            continue;
+        }
+        let object = objects.next().unwrap();
+        if let InlineObject::BookmarkStart { name } = object {
+            markers.push((name.as_str(), prefix.clone()));
+        }
+        prefix.push_str(object.plain_text());
+    }
+    assert_eq!(markers, [("EntryStart", "Inc".into()), ("EntryEnd", "Included".into())]);
+    assert_eq!(serde_json::to_value(&source).unwrap(), before);
+}
+
+#[derive(Clone, Copy)]
+enum BadMarker {
+    ChangedLabel,
+    NonemptyRange,
+    DuplicateName,
+    MissingTarget,
+    OutsideCache,
+}
+
+#[test]
+fn ambiguous_cache_markers_refuse() {
+    use BadMarker::*;
+    for invalid in [ChangedLabel, NonemptyRange, DuplicateName, MissingTarget, OutsideCache] {
+        let mut doc = marked_cache();
+        match invalid {
+            ChangedLabel => {
+                let p = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+                p.insert_text(OBJ.len_utf8(), "Different ", &CharProps::default()).unwrap();
+            }
+            NonemptyRange => {
+                let p = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+                let off = p
+                    .objects_with_offsets()
+                    .find_map(|(off, obj)| matches!(obj, InlineObject::BookmarkStart { name } if name == "EntryStart").then_some(off))
+                    .unwrap();
+                p.insert_text(off + OBJ.len_utf8(), "inside", &CharProps::default()).unwrap();
+            }
+            DuplicateName => {
+                let p = doc.para_mut(StoryRef::Body, &Path::top(5)).unwrap();
+                p.insert_object(0, InlineObject::BookmarkEnd { name: "EntryStart".into() }, &CharProps::default()).unwrap();
+                p.insert_object(0, InlineObject::BookmarkStart { name: "EntryStart".into() }, &CharProps::default()).unwrap();
+            }
+            MissingTarget => {
+                let p = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+                for obj in &mut p.objects {
+                    if let InlineObject::Field { instr, .. } = obj {
+                        *instr = "PAGEREF Absent".into();
+                    }
+                }
+            }
+            OutsideCache => {
+                let p = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+                p.insert_object(0, InlineObject::BookmarkEnd { name: "Outside".into() }, &CharProps::default()).unwrap();
+                p.insert_object(0, InlineObject::BookmarkStart { name: "Outside".into() }, &CharProps::default()).unwrap();
+            }
+        }
+        let before = serde_json::to_value(&doc).unwrap();
+        let mut session = Session::new(doc);
+        assert!(session.run("references.updateToc", &json!({"forPdf": true})).is_err());
+        assert_eq!(serde_json::to_value(&session.doc).unwrap(), before);
+    }
+}
+
+#[test]
+fn repeated_refresh_keeps_marks() {
+    let mut doc = control();
+    doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap().section = None;
+    doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap().insert_text(0, "\u{000c}", &CharProps::default()).unwrap();
+    for (doc, expected) in [(doc, "Included\t2"), (marked_cache(), "Included\t1")] {
+        let mut session = refresh_doc(doc).unwrap();
+        let marks = session.doc.bookmarks();
+        for _ in 0..3 {
+            session.run("references.updateToc", &json!({"forPdf": true})).unwrap();
+            assert_eq!(session.doc.bookmarks(), marks);
+            let print = crate::print_fields::prepare(&session.doc, &Default::default()).unwrap();
+            let (start, _) = toc_range(&session).unwrap();
+            assert_eq!(print.doc.body[start + 1].as_para().unwrap().plain_text(), expected);
+        }
+    }
+}
+
+fn colliding_cache() -> Document {
+    let mut doc = marked_cache();
+    for path in doc.para_paths(StoryRef::Body) {
+        for object in &mut doc.para_mut(StoryRef::Body, &path).unwrap().objects {
+            match object {
+                InlineObject::BookmarkStart { name } | InlineObject::BookmarkEnd { name } if name == "_TocExample" => {
+                    *name = "HeadingTarget".into();
+                }
+                InlineObject::BookmarkStart { name } | InlineObject::BookmarkEnd { name } if name == "EntryStart" => {
+                    *name = "_Toc000000001".into();
+                }
+                InlineObject::Field { instr, .. } if instr == r"PAGEREF _TocExample \h" => {
+                    *instr = r"PAGEREF HeadingTarget \h".into();
+                }
+                _ => {}
+            }
+        }
+    }
+    doc
+}
+
+#[test]
+fn cache_names_avoid_heading_ids() {
+    let doc = colliding_cache();
+    let before = serde_json::to_value(&doc).unwrap();
+    let mut session = refresh_doc(doc.clone()).unwrap();
+    let assert_mark = |session: &Session| {
+        let marks = session.doc.bookmarks();
+        let matching: Vec<_> = marks.iter().filter(|(name, _)| name == "_Toc000000001").collect();
+        assert_eq!(matching.len(), 1, "retained cache marker must not become a heading target");
+        let (start, _) = toc_range(session).unwrap();
+        assert_eq!(matching[0].1.path, Path::top(start + 1));
+        assert_eq!(session.doc.body[start + 1].as_para().unwrap().plain_text(), "Included\t1");
+    };
+    assert_mark(&session);
+    session.run("references.updateToc", &json!({"forPdf": true})).unwrap();
+    assert_mark(&session);
+    assert_eq!(serde_json::to_value(&doc).unwrap(), before);
+}
+
+#[test]
+fn cache_id_limit_is_atomic() {
+    let mut doc = colliding_cache();
+    let other = doc.para_mut(StoryRef::Body, &Path::top(5)).unwrap();
+    let name = format!("_Toc{}", u64::MAX);
+    other.insert_object(0, InlineObject::BookmarkEnd { name: name.clone() }, &CharProps::default()).unwrap();
+    other.insert_object(0, InlineObject::BookmarkStart { name }, &CharProps::default()).unwrap();
+    let before = serde_json::to_value(&doc).unwrap();
+    let mut session = Session::new(doc);
+    let error = session.run("references.updateToc", &json!({"forPdf": true})).unwrap_err();
+    assert!(error.to_string().contains("bookmark identifier exceeds supported range"));
+    assert_eq!(serde_json::to_value(&session.doc).unwrap(), before);
+}
+
+#[test]
+fn pdf_toc_page_links() {
+    use hayro_syntax::object::{Array, Dict, Number};
+
+    let mut bounds = Vec::new();
+    for (switches, pages, title_link) in [("", true, false), (r" \h", true, true), (r" \n", false, false), (r" \h \n", false, true)] {
+        let mut doc = control();
+        if let InlineObject::FieldStart { instr, .. } = &mut doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().objects[0] {
+            *instr = format!(r#"TOC \o "1-2"{switches}"#);
+        }
+        let session = refresh_doc(doc).unwrap();
+        let before = serde_json::to_value(&session.doc).unwrap();
+        let bytes = session.print_pdf(&json!({})).unwrap().0;
+        let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+        let links: Vec<_> = pdf
+            .pages()
+            .iter()
+            .flat_map(|page| page.raw().get::<Array>(b"Annots").into_iter().flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>()).collect::<Vec<_>>())
+            .map(|a| {
+                let target = a.get::<Array>(b"Dest").and_then(|a| a.raw_iter().next()).and_then(|r| r.as_obj_ref()).unwrap();
+                assert!(pdf.pages().iter().any(|page| page.raw().obj_id().map(Into::into) == Some(target)), "internal heading destination");
+                let rect: Vec<_> = a.get::<Array>(b"Rect").unwrap().iter::<Number>().map(|n| n.as_f32()).collect();
+                (rect[0], rect[2])
+            })
+            .collect();
+        eprintln!("TOC{switches}: annotation bounds {links:?}");
+        assert_eq!(!links.is_empty(), pages || title_link, "TOC{switches}: visible page numbers link without the outer h switch");
+        let entry = session.doc.body[1].as_para().unwrap();
+        assert_eq!(entry.runs[0].props.link.is_some(), title_link, "only the h switch links the title");
+        if pages {
+            bounds.push((links.iter().map(|r| r.0).fold(f32::INFINITY, f32::min), links.iter().map(|r| r.1).fold(f32::NEG_INFINITY, f32::max)));
+        }
+        assert_eq!(serde_json::to_value(&session.doc).unwrap(), before, "PDF export leaves source unchanged");
+    }
+    assert!(bounds[0].0 > bounds[1].0, "page-only annotation starts after the plain title");
+    assert!(bounds[0].1 - bounds[0].0 < bounds[1].1 - bounds[1].0, "page-only annotation excludes the title and leader");
+}

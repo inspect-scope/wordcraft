@@ -1,4 +1,4 @@
-use super::boxes::{BoxInput, layout_box};
+use super::boxes::{BoxInput, FloatObstacle, layout_box};
 use super::ctx::{Ctx, with_pin};
 use super::floats::{EarlyFloats, WrapArea};
 use super::flow::again;
@@ -49,8 +49,8 @@ pub(crate) struct PageBuilder<'a> {
     /// Wrap areas of floating objects on this page (see [`wrap_area`]).
     pub(crate) excl: Vec<WrapArea>,
     pub(crate) replay_excl: Vec<WrapArea>,
-    /// Wrap areas of the floating tables on this page, which others may not overlap.
-    pub(crate) float_tables: Vec<Rect>,
+    /// Wrap areas and overlap policies of the floating tables on this page.
+    pub(crate) float_tables: Vec<FloatObstacle>,
     pub(crate) planned_tables: Vec<TableWrap>,
     pub(crate) placed_tables: Vec<TableWrap>,
     pub(crate) late_table: bool,

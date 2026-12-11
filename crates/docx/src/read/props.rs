@@ -546,7 +546,7 @@ impl PropCtx {
                     t.partial_cell_margins = t.cell_margins.is_none().then_some(sides);
                 }
                 "w:tblLook" => t.look = look(k),
-                "w:tblpPr" => t.float = Some(table_float(k)),
+                "w:tblpPr" => t.float = table_float(k),
                 "w:tblOverlap" => {
                     if let Some(f) = t.float.as_mut() {
                         f.overlap = k.attr("w:val") != Some("never");
@@ -821,26 +821,32 @@ pub fn note_pr(e: &El, fmt: bool) -> NoteProps {
 }
 
 /// `w:tblpPr`: a floating table's anchors, offsets or alignments and distances from text.
-fn table_float(e: &El) -> TableFloat {
+fn table_float(e: &El) -> Option<TableFloat> {
     use wordcraft_doc::para::{Anchor, FloatAlign};
     let pt = |n: &str| e.attr(n).and_then(|v| measure(v, 20.0)).map(|v| v.clamp(-31_680.0, 31_680.0)).unwrap_or(0.0);
     let dist = |n: &str| pt(n).clamp(0.0, 1584.0);
-    let rel = |n: &str, text: Anchor| match e.attr(n) {
+    let rel = |n: &str, text: Anchor, default: Anchor| match e.attr(n) {
         Some("page") => Anchor::Page,
         Some("margin") => Anchor::Margin,
+        None => default,
         _ => text,
     };
     let align = |n: &str| e.attr(n).and_then(FloatAlign::from_ooxml);
-    TableFloat {
-        h_rel: rel("w:horzAnchor", Anchor::Column),
-        v_rel: rel("w:vertAnchor", Anchor::Paragraph),
+    let float = TableFloat {
+        h_rel: rel("w:horzAnchor", Anchor::Column, Anchor::Column),
+        v_rel: rel("w:vertAnchor", Anchor::Paragraph, Anchor::Margin),
         x: pt("w:tblpX"),
         y: pt("w:tblpY"),
         h_align: align("w:tblpXSpec"),
         v_align: align("w:tblpYSpec"),
         dist: [dist("w:leftFromText"), dist("w:topFromText"), dist("w:rightFromText"), dist("w:bottomFromText")],
         overlap: true,
+    };
+    // Word ignores these non-floating forms (MS-OE376 2.1.163b).
+    if e.attrs.is_empty() || (float.x == 0.0 && float.y == 0.0 && float.h_rel == Anchor::Column && float.v_rel != Anchor::Paragraph) {
+        return None;
     }
+    Some(float)
 }
 
 /// `w:eastAsianLayout` (ISO/IEC 29500-1 §17.3.2.10). Attributes the schema doesn't allow (an id

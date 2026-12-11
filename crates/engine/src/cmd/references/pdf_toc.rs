@@ -7,6 +7,8 @@ use super::{
 
 const MAX_INSTRUCTION_BYTES: usize = 4096;
 const MAX_ENTRIES: usize = 10_000;
+const MAX_CACHED_BOOKMARKS: usize = 10_000;
+const MAX_BOOKMARK_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 fn failed(reason: &str) -> CmdError {
     CmdError::Failed(format!("PDF TOC refresh: {reason}"))
@@ -68,6 +70,122 @@ struct Table {
     start: usize,
     code: FieldCode,
     split_end: Option<Pos>,
+    marks: Vec<EntryMark>,
+}
+
+struct EntryMark {
+    entry: usize,
+    off: usize,
+    name: String,
+}
+
+fn cached_marks(
+    s: &Session,
+    at: &Pos,
+    end: Option<&Pos>,
+    last: usize,
+    entries: &[super::toc::TocEntry],
+    code: &FieldCode,
+) -> Result<Vec<EntryMark>, CmdError> {
+    let mut names = std::collections::HashMap::<String, (usize, usize)>::new();
+    for story in std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().copied().map(StoryRef::Part)) {
+        for path in s.doc.para_paths(story) {
+            let Some(para) = s.doc.para(story, &path) else { continue };
+            for object in &para.objects {
+                match object {
+                    InlineObject::BookmarkStart { name } => names.entry(name.clone()).or_default().0 += 1,
+                    InlineObject::BookmarkEnd { name } => names.entry(name.clone()).or_default().1 += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let targets = s.doc.bookmarks();
+    let mut marks = Vec::new();
+    let mut text_bytes = 0usize;
+    for i in at.path.last()..=last {
+        let para = s.doc.body.get(i).and_then(|block| block.as_para()).ok_or_else(|| failed("TOC entry is missing"))?;
+        let inside = |off: usize| (i != at.path.last() || off > at.off) && end.is_none_or(|end| i != end.path.last() || off < end.off);
+        if !para
+            .objects_with_offsets()
+            .any(|(off, object)| inside(off) && matches!(object, InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }))
+        {
+            continue;
+        }
+        text_bytes = para
+            .objects
+            .iter()
+            .try_fold(para.text.len(), |bytes, object| bytes.checked_add(object.plain_text().len()))
+            .and_then(|bytes| text_bytes.checked_add(bytes))
+            .filter(|bytes| *bytes <= MAX_BOOKMARK_TEXT_BYTES)
+            .ok_or_else(|| failed("TOC bookmark text exceeds supported limits"))?;
+        let mut text = String::new();
+        let mut objects = para.objects.iter();
+        let mut positions = Vec::new();
+        for (off, ch) in para.text.char_indices() {
+            if ch != OBJ {
+                text.push(ch);
+                continue;
+            }
+            let Some(object) = objects.next() else { return Err(failed("TOC object is missing")) };
+            if inside(off) {
+                positions.push((off, text.len(), object));
+            }
+            text.push_str(object.plain_text());
+        }
+        let mut pages = positions.iter().filter_map(|(off, plain, object)| {
+            let InlineObject::Field { instr, .. } = object else { return None };
+            let field = FieldCode::parse(instr);
+            if field.name != "PAGEREF" || field.args.len() != 1 {
+                return None;
+            }
+            Some((*off, *plain, field.args.into_iter().next()?))
+        });
+        let Some((page_off, page_plain, target)) = pages.next() else { return Err(failed("TOC bookmark target is missing")) };
+        if pages.next().is_some() || names.get(&target) != Some(&(1, 1)) {
+            return Err(failed("TOC bookmark target is ambiguous"));
+        }
+        let Some((_, target)) = targets.iter().find(|(name, _)| name == &target) else { return Err(failed("TOC bookmark target is missing")) };
+        let mut matching = entries.iter().enumerate().filter(|(_, entry)| entry.path == target.path);
+        let Some((index, entry)) = matching.next() else { return Err(failed("TOC bookmark heading is missing")) };
+        let expected = format!("{}{}", entry.text, code.arg('p').unwrap_or("\t"));
+        if matching.next().is_some() || text.get(..page_plain) != Some(expected.as_str()) {
+            return Err(failed("TOC bookmark label cannot be mapped"));
+        }
+        let mut j = 0;
+        while let Some((off, plain, object)) = positions.get(j) {
+            match object {
+                InlineObject::BookmarkStart { name } => {
+                    if *off > page_off
+                        || name.is_empty()
+                        || names.get(name) != Some(&(1, 1))
+                        || !matches!(positions.get(j + 1), Some((end_off, _, InlineObject::BookmarkEnd { name: other })) if off.checked_add(OBJ.len_utf8()) == Some(*end_off) && name == other)
+                    {
+                        return Err(failed("TOC bookmark range cannot be mapped"));
+                    }
+                    if marks.len() == MAX_CACHED_BOOKMARKS {
+                        return Err(failed("too many TOC bookmarks"));
+                    }
+                    marks.push(EntryMark { entry: index, off: *plain, name: name.clone() });
+                    j += 2;
+                }
+                InlineObject::BookmarkEnd { .. } => return Err(failed("TOC bookmark range cannot be mapped")),
+                _ => j += 1,
+            }
+        }
+    }
+    marks.sort_by_key(|mark| (mark.entry, mark.off));
+    Ok(marks)
+}
+
+fn restore_marks(s: &mut Session, start: usize, marks: &[EntryMark]) -> Result<(), CmdError> {
+    for mark in marks.iter().rev() {
+        let para = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(start + 1 + mark.entry))?;
+        let props = para.props_at(mark.off).clone();
+        para.insert_object(mark.off, InlineObject::BookmarkEnd { name: mark.name.clone() }, &props)?;
+        para.insert_object(mark.off, InlineObject::BookmarkStart { name: mark.name.clone() }, &props)?;
+    }
+    Ok(())
 }
 
 fn supported_tail(para: &Paragraph, end: &Pos) -> bool {
@@ -223,6 +341,7 @@ fn admit(s: &Session) -> Result<Admission, CmdError> {
                 }
                 InlineObject::Field { instr, .. } if FieldCode::parse(instr).name == "PAGEREF" => {}
                 object if internal_link_cache(object) => {}
+                InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. } if i != at.path.last() || off > at.off => {}
                 _ => return Err(failed("TOC contains unsupported objects or field nesting")),
             }
         }
@@ -231,6 +350,7 @@ fn admit(s: &Session) -> Result<Admission, CmdError> {
     if entries.len() > MAX_ENTRIES {
         return Err(failed("too many TOC entries"));
     }
+    let marks = cached_marks(s, &at, end.as_ref(), last, &entries, &code)?;
     for entry in entries {
         let Some(para) = s.doc.para(StoryRef::Body, &entry.path) else { continue };
         let target = Pos::new(StoryRef::Body, entry.path.clone(), entry.lead);
@@ -257,7 +377,7 @@ fn admit(s: &Session) -> Result<Admission, CmdError> {
     if moves_to_previous && s.doc.body.get(start).and_then(|block| block.as_para()).is_some_and(|para| para.section.is_some()) {
         return Err(failed("TOC heading ends a different section"));
     }
-    Ok(Admission::Refresh(Table { start, code, split_end }))
+    Ok(Admission::Refresh(Table { start, code, split_end, marks }))
 }
 
 fn unwrap_gallery(s: &Session) -> Result<Option<Session>, CmdError> {
@@ -327,6 +447,7 @@ pub(super) fn refresh(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     update_toc(s)?;
+    restore_marks(s, table.start, &table.marks)?;
     let restyled = kept_style.is_some();
     if let Some(style) = kept_style {
         let index = toc_range(s).ok_or_else(|| failed("refreshed TOC is missing"))?.1 + 1;

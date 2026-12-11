@@ -1,4 +1,4 @@
-use super::boxes::{BoxInput, layout_box};
+use super::boxes::{BoxInput, FloatObstacle, layout_box};
 use super::cache::{Totals, hash_of};
 use super::ctx::{Ctx, with_pct_base, with_pin};
 use super::floats::WrapArea;
@@ -6,8 +6,7 @@ use super::flow::again;
 use super::page::{PageBuilder, PageFrame, page_border_rules};
 use super::placed::{HfSlot, Placed};
 use super::{
-    Arc, Document, HashMap, HashSet, HeaderSet, InlineObject, Page, Path, Rect, SectionProps, SectionStart, StoryRef, ViewMode, fields, styleref,
-    work,
+    Arc, Document, HashMap, HashSet, HeaderSet, InlineObject, Page, Path, SectionProps, SectionStart, StoryRef, ViewMode, fields, styleref, work,
 };
 
 /// Whether a section that starts on a new page needs a blank page first so it lands on the right
@@ -115,9 +114,9 @@ impl Linked {
 /// 5 000 pages).
 pub(crate) const MAX_HEADER_ITEMS: usize = 500_000;
 
-/// Header tables can displace a non-overlapping body table. Page-positioned drawings keep
+/// Header tables can displace a body table when either forbids overlap. Page-positioned drawings keep
 /// their own wrapping rules, so only table areas are retained from the header layout.
-pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
+pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<FloatObstacle> {
     if pb.web || ctx.opts.view == ViewMode::Read {
         return Vec::new();
     }
@@ -163,8 +162,7 @@ pub(crate) fn header_table_areas(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<Rect> {
     ctx.grid = grid;
     ctx.track_totals = track;
     for r in &mut areas {
-        r.x += x;
-        r.y += sect.header;
+        r.translate(x, sect.header);
     }
     ctx.header_tables.insert(key, areas.clone());
     areas
